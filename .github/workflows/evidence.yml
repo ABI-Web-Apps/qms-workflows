@@ -1,0 +1,120 @@
+name: evidence
+
+# Reusable workflow. A product repository calls it as the last job of its CI:
+#
+#   evidence:
+#     needs: [test]
+#     if: always() && github.event_name != 'pull_request'
+#     permissions:
+#       contents: read
+#     uses: ABI-Web-Apps/qms-workflows/.github/workflows/evidence.yml@v1
+#     with:
+#       sbom-paths: '.'
+#
+# It holds no secret and writes nothing outside the calling run. It uploads a CycloneDX SBOM per
+# path (artifact qms-sbom-<name>) and the marker artifact qms-evidence, {"schema":1,"baseline":b}.
+# The collector in ABI-Web-Apps/qms-evidence later reads the run from the GitHub API (commit,
+# event, times, each job's result), the callers' junit-<job id> artifacts and these artifacts,
+# and commits the bundle. A gate job's display name must equal its job id.
+#
+# It runs only for a push to main, a release, or a workflow_dispatch on main with baseline: true.
+# Its job names start with qms- so the collector does not count them as gates.
+#
+# It lives in this public repository, not in the private ABI-Web-Apps/qms, because GitHub lets a
+# public repository call only a public repository's reusable workflow.
+
+on:
+  workflow_call:
+    inputs:
+      sbom-paths:
+        description: Comma- or newline-separated project paths to scan for an SBOM
+        type: string
+        default: .
+      baseline:
+        description: Mark this run as a legacy baseline
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  qms-plan:
+    name: qms-plan
+    # The status function matters: without it `success()` is implied and a failed gate in the
+    # caller would skip this job, and with it the marker, so a red run would go unrecorded.
+    if: >-
+      !cancelled() && (github.event_name == 'release' ||
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.baseline))))
+    runs-on: ubuntu-latest
+    outputs:
+      sbom: ${{ steps.split.outputs.sbom }}
+    steps:
+      - name: Split the SBOM paths
+        id: split
+        env:
+          SBOM_PATHS: ${{ inputs.sbom-paths }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -eu
+          json='[]'
+          while IFS= read -r p; do
+            p="$(printf '%s' "$p" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -n "$p" ] || continue
+            if [ "$p" = "." ]; then name="$REPO_NAME"; else name="$(basename "$p")"; fi
+            json="$(printf '%s' "$json" | jq -c --arg path "$p" --arg name "$name" '. + [{path: $path, name: $name}]')"
+          done < <(printf '%s\n' "$SBOM_PATHS" | tr ',' '\n')
+          if [ "$json" = '[]' ]; then echo "sbom-paths is empty" >&2; exit 1; fi
+          echo "sbom=$json" >> "$GITHUB_OUTPUT"
+
+  qms-sbom:
+    name: qms-sbom ${{ matrix.project.name }}
+    needs: qms-plan
+    if: always() && needs.qms-plan.result == 'success'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.qms-plan.outputs.sbom) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The SBOM action writes output-file but does not create its folder.
+      - name: Create the SBOM folder
+        run: mkdir -p sbom
+
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: ${{ matrix.project.path }}
+          format: cyclonedx-json
+          output-file: sbom/${{ matrix.project.name }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qms-sbom-${{ matrix.project.name }}
+          path: sbom/${{ matrix.project.name }}.cdx.json
+          if-no-files-found: error
+
+  qms-marker:
+    name: qms-marker
+    needs: [qms-plan, qms-sbom]
+    # A failed SBOM job still leaves a marker: the bundle then records the SBOMs that exist.
+    if: always() && needs.qms-plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the marker
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          jq -n --argjson baseline "$BASELINE" '{schema: 1, baseline: $baseline}' > qms-evidence.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qms-evidence
+          path: qms-evidence.json
+          if-no-files-found: error
